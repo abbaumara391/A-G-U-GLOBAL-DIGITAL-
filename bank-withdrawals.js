@@ -1,57 +1,62 @@
 
 /* ============================================================
    A G U GLOBAL DIGITAL
-   CUSTOMER BANK ACCOUNTS
-   Secure bank-account management — withdrawals remain disabled
+   CUSTOMER BANK ACCOUNT MANAGEMENT
+   PAYSTACK BANK LIST + AUTOMATIC ACCOUNT NAME RESOLUTION
+   STRICT SERVER-SIDE PROFILE NAME MATCHING
    ============================================================ */
 
 (() => {
   "use strict";
 
-  const CONFIG = window.AGU_CONFIG || {};
-  const SUPABASE_URL = CONFIG.SUPABASE_URL;
-  const SUPABASE_KEY = CONFIG.SUPABASE_PUBLISHABLE_KEY;
-
-  const FUNCTION_URL =
-    `${SUPABASE_URL}/functions/v1/agu-bank-withdrawals`;
-
-  let client = null;
-  let currentUser = null;
-  let mounted = false;
-  let loading = false;
+  const config = window.AGU_CONFIG || {};
+  const SUPABASE_URL = config.SUPABASE_URL;
+  const SUPABASE_KEY = config.SUPABASE_PUBLISHABLE_KEY;
 
   if (
     !window.supabase ||
     !SUPABASE_URL ||
     !SUPABASE_KEY
   ) {
-    console.error("AGU bank accounts: Supabase configuration unavailable.");
+    console.error("AGU bank account module: Supabase configuration unavailable.");
     return;
   }
 
-  client = window.supabase.createClient(
+  const db = window.supabase.createClient(
     SUPABASE_URL,
     SUPABASE_KEY
   );
 
-  const escapeHTML = (value) =>
-    String(value ?? "").replace(/[&<>"']/g, (char) => ({
+  const FUNCTION_URL =
+    `${SUPABASE_URL}/functions/v1/agu-bank-withdrawals`;
+
+  let mounted = false;
+  let busy = false;
+  let banks = [];
+  let resolved = false;
+  let resolutionTimer = null;
+  let lastResolvedNumber = "";
+  let lastResolvedBank = "";
+
+  function escapeHTML(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (char) => ({
       "&": "&amp;",
       "<": "&lt;",
       ">": "&gt;",
       '"': "&quot;",
       "'": "&#039;"
     })[char]);
-
-  function showMessage(message, type = "info") {
-    const element = document.getElementById("aguBankMessage");
-    if (!element) return;
-
-    element.textContent = message;
-    element.className = `agu-bank-message ${type}`;
   }
 
-  function getStyles() {
+  function message(text, type = "info") {
+    const el = document.getElementById("aguBankMessage");
+    if (!el) return;
+
+    el.textContent = text;
+    el.className = `agu-bank-message ${type}`;
+  }
+
+  function styles() {
     if (document.getElementById("aguBankStyles")) return;
 
     const style = document.createElement("style");
@@ -71,6 +76,10 @@
         margin: 5px 0 8px;
       }
 
+      #aguBankSection h3 {
+        margin: 0 0 12px;
+      }
+
       #aguBankSection .agu-bank-muted {
         color: #a9bfd2;
         font-size: 13px;
@@ -79,8 +88,8 @@
 
       #aguBankSection .agu-bank-form {
         display: grid;
-        grid-template-columns: repeat(2,minmax(0,1fr));
-        gap: 13px;
+        grid-template-columns: 1fr;
+        gap: 14px;
         margin-top: 18px;
       }
 
@@ -91,7 +100,8 @@
         font-weight: 600;
       }
 
-      #aguBankSection input {
+      #aguBankSection input,
+      #aguBankSection select {
         box-sizing: border-box;
         width: 100%;
         margin-top: 7px;
@@ -104,18 +114,15 @@
         outline: none;
       }
 
+      #aguBankSection select:focus,
       #aguBankSection input:focus {
         border-color: #48b8a0;
-      }
-
-      #aguBankSection .agu-bank-full {
-        grid-column: 1 / -1;
       }
 
       #aguBankSection .agu-bank-button {
         border: 0;
         border-radius: 9px;
-        padding: 12px 16px;
+        padding: 13px 16px;
         background: #168c70;
         color: #fff;
         font-weight: 700;
@@ -123,14 +130,14 @@
       }
 
       #aguBankSection .agu-bank-button:disabled {
-        opacity: .55;
+        opacity: .5;
         cursor: not-allowed;
       }
 
       #aguBankSection .agu-bank-message {
         margin-top: 13px;
         font-size: 13px;
-        line-height: 1.5;
+        line-height: 1.6;
       }
 
       #aguBankSection .agu-bank-message.error {
@@ -145,10 +152,28 @@
         color: #a9bfd2;
       }
 
+      #aguBankSection .agu-name-result {
+        display: none;
+        padding: 13px;
+        border-radius: 10px;
+        background: rgba(22,140,112,.12);
+        border: 1px solid rgba(72,184,160,.35);
+      }
+
+      #aguBankSection .agu-name-result.visible {
+        display: block;
+      }
+
+      #aguBankSection .agu-name-result strong {
+        display: block;
+        margin-top: 5px;
+        color: #8ee5c6;
+      }
+
       #aguBankSection .agu-bank-list {
         display: grid;
         gap: 11px;
-        margin-top: 18px;
+        margin-top: 16px;
       }
 
       #aguBankSection .agu-bank-item {
@@ -204,29 +229,55 @@
         #aguBankSection {
           padding: 16px;
         }
-
-        #aguBankSection .agu-bank-form {
-          grid-template-columns: 1fr;
-        }
-
-        #aguBankSection .agu-bank-full {
-          grid-column: auto;
-        }
       }
     `;
 
     document.head.appendChild(style);
   }
 
-  function mountSection() {
+  async function api(path = "", options = {}) {
+    const { data, error } = await db.auth.getSession();
+
+    if (error || !data?.session?.access_token) {
+      throw new Error("Your session has expired. Please sign in again.");
+    }
+
+    const response = await fetch(`${FUNCTION_URL}${path}`, {
+      method: options.method || "GET",
+      headers: {
+        "Content-Type": "application/json",
+        "apikey": SUPABASE_KEY,
+        "Authorization": `Bearer ${data.session.access_token}`
+      },
+      ...(options.body
+        ? { body: JSON.stringify(options.body) }
+        : {})
+    });
+
+    const result = await response.json().catch(() => null);
+
+    if (!response.ok || !result || result.success === false) {
+      throw new Error(
+        result?.message ||
+        result?.error ||
+        "The bank-account service could not complete the request."
+      );
+    }
+
+    return result;
+  }
+
+  function mount() {
     const dashboard = document.getElementById("dashboardView");
     const summary = dashboard?.querySelector(".summary-grid");
 
-    if (!dashboard || !summary || document.getElementById("aguBankSection")) {
-      return;
-    }
+    if (
+      !dashboard ||
+      !summary ||
+      document.getElementById("aguBankSection")
+    ) return;
 
-    getStyles();
+    styles();
 
     const section = document.createElement("section");
     section.id = "aguBankSection";
@@ -237,43 +288,21 @@
       <h2>My Bank Accounts</h2>
 
       <p class="agu-bank-muted">
-        Add a Nigerian bank account for future withdrawals.
-        Account details are encrypted before storage.
-        Every new account requires administrator verification.
+        Add a Nigerian bank account. AGU automatically checks
+        the account name against your registered AGU profile.
+        Accounts with mismatched names are rejected.
       </p>
 
       <form id="aguBankForm" class="agu-bank-form" autocomplete="off">
+
         <label>
-          Bank name
-          <input
-            id="aguBankName"
-            type="text"
-            maxlength="100"
-            required
-            placeholder="e.g. Access Bank">
+          Select bank
+          <select id="aguBankSelect" required>
+            <option value="">Loading Nigerian banks…</option>
+          </select>
         </label>
 
         <label>
-          Bank code
-          <input
-            id="aguBankCode"
-            type="text"
-            maxlength="20"
-            required
-            placeholder="Bank code">
-        </label>
-
-        <label class="agu-bank-full">
-          Account holder name
-          <input
-            id="aguAccountName"
-            type="text"
-            maxlength="100"
-            required
-            placeholder="Name registered with the bank">
-        </label>
-
-        <label class="agu-bank-full">
           Account number
           <input
             id="aguAccountNumber"
@@ -282,15 +311,28 @@
             maxlength="10"
             minlength="10"
             pattern="[0-9]{10}"
+            autocomplete="off"
             required
             placeholder="Enter your 10-digit account number">
         </label>
 
+        <div
+          id="aguNameResult"
+          class="agu-name-result"
+          aria-live="polite">
+          <span class="agu-bank-muted">Verified bank account name</span>
+          <strong id="aguResolvedName"></strong>
+          <small class="agu-bank-muted">
+            This name has been checked against your AGU profile.
+          </small>
+        </div>
+
         <button
           id="aguSaveBankButton"
-          class="agu-bank-button agu-bank-full"
-          type="submit">
-          Save Bank Account Securely
+          class="agu-bank-button"
+          type="submit"
+          disabled>
+          Verify and Save Bank Account
         </button>
       </form>
 
@@ -299,149 +341,255 @@
         class="agu-bank-message info"
         role="status"
         aria-live="polite">
-        Your account will be pending verification after saving.
+        Select your bank and enter your account number.
       </div>
 
       <div class="agu-bank-divider"></div>
 
       <h3>Saved bank accounts</h3>
       <div id="aguBankList" class="agu-bank-list">
-        <p class="agu-bank-muted">Loading your accounts…</p>
+        <p class="agu-bank-muted">Loading accounts…</p>
       </div>
 
       <div class="agu-bank-divider"></div>
 
       <h3>Withdrawal history</h3>
       <p class="agu-bank-muted">
-        Withdrawal requests are not available yet.
-        This section only displays existing records.
+        Withdrawal requests remain disabled. This section
+        only displays existing withdrawal records.
       </p>
       <div id="aguWithdrawalList" class="agu-bank-list">
         <p class="agu-bank-muted">Loading history…</p>
       </div>
 
       <p class="agu-bank-muted" style="margin-top:18px">
-        Security notice: Saving a bank account does not activate
-        withdrawals or move money from your wallet.
+        Saving a bank account does not activate withdrawals
+        or debit your wallet.
       </p>
     `;
 
     summary.parentNode.insertBefore(section, summary);
-    mounted = true;
 
-    document
-      .getElementById("aguBankForm")
-      .addEventListener("submit", saveBankAccount);
+    document.getElementById("aguBankForm")
+      .addEventListener("submit", saveAccount);
 
-    document
-      .getElementById("aguBankList")
-      .addEventListener("click", handleAccountAction);
+    document.getElementById("aguBankSelect")
+      .addEventListener("change", resetResolution);
 
+    document.getElementById("aguAccountNumber")
+      .addEventListener("input", onAccountNumberInput);
+
+    document.getElementById("aguBankList")
+      .addEventListener("click", onAccountListClick);
+
+    loadBanks();
     loadAccounts();
     loadWithdrawals();
   }
 
-  async function request(path, options = {}) {
-    const { data: sessionData, error: sessionError } =
-      await client.auth.getSession();
-
-    if (sessionError || !sessionData?.session?.access_token) {
-      throw new Error("Please sign in again to manage bank accounts.");
-    }
-
-    const token = sessionData.session.access_token;
-
-    const response = await fetch(`${FUNCTION_URL}${path}`, {
-      method: options.method || "GET",
-      headers: {
-        "Content-Type": "application/json",
-        "apikey": SUPABASE_KEY,
-        "Authorization": `Bearer ${token}`
-      },
-      ...(options.body
-        ? { body: JSON.stringify(options.body) }
-        : {})
-    });
-
-    let result;
+  async function loadBanks() {
+    const select = document.getElementById("aguBankSelect");
+    if (!select) return;
 
     try {
-      result = await response.json();
-    } catch {
-      throw new Error("The bank-account service returned an invalid response.");
-    }
+      const result = await api("?view=banks");
+      banks = Array.isArray(result.banks) ? result.banks : [];
 
-    if (!response.ok || result.success === false) {
-      throw new Error(
-        result.message ||
-        result.error ||
-        "The bank-account request could not be completed."
-      );
-    }
+      if (!banks.length) {
+        select.innerHTML =
+          '<option value="">No banks currently available</option>';
+        message("The bank list could not be loaded.", "error");
+        return;
+      }
 
-    return result;
+      select.innerHTML =
+        '<option value="">Choose your bank</option>' +
+        banks.map((bank) => `
+          <option
+            value="${escapeHTML(bank.code)}"
+            data-bank-name="${escapeHTML(bank.name)}">
+            ${escapeHTML(bank.name)}
+          </option>
+        `).join("");
+
+    } catch (error) {
+      select.innerHTML =
+        '<option value="">Unable to load banks</option>';
+      message(error.message, "error");
+    }
   }
 
-  async function saveBankAccount(event) {
-    event.preventDefault();
+  function resetResolution() {
+    resolved = false;
+    lastResolvedNumber = "";
+    lastResolvedBank = "";
 
-    if (loading) return;
-
-    const bankName =
-      document.getElementById("aguBankName").value.trim();
-
-    const bankCode =
-      document.getElementById("aguBankCode").value.trim();
-
-    const accountName =
-      document.getElementById("aguAccountName").value.trim();
-
-    const accountNumber =
-      document.getElementById("aguAccountNumber").value.trim();
-
-    if (!/^\d{10}$/.test(accountNumber)) {
-      showMessage("Enter a valid 10-digit Nigerian account number.", "error");
-      return;
-    }
-
-    if (!bankName || !bankCode || !accountName) {
-      showMessage("Please complete all bank-account fields.", "error");
-      return;
-    }
-
+    const result = document.getElementById("aguNameResult");
     const button = document.getElementById("aguSaveBankButton");
 
-    try {
-      loading = true;
-      button.disabled = true;
-      button.textContent = "Encrypting and saving…";
+    if (result) result.classList.remove("visible");
+    if (button) button.disabled = true;
 
-      const result = await request("", {
+    if (resolutionTimer) clearTimeout(resolutionTimer);
+
+    message("Enter your 10-digit account number for verification.");
+  }
+
+  function onAccountNumberInput() {
+    const input = document.getElementById("aguAccountNumber");
+    const number = input.value.replace(/\D/g, "").slice(0, 10);
+
+    input.value = number;
+    resetResolution();
+
+    if (number.length !== 10) {
+      message("Enter all 10 digits of your bank account number.");
+      return;
+    }
+
+    const bankCode =
+      document.getElementById("aguBankSelect").value;
+
+    if (!bankCode) {
+      message("Please select your bank first.", "error");
+      return;
+    }
+
+    message("Checking account details with your bank…");
+
+    resolutionTimer = setTimeout(() => {
+      resolveAccount();
+    }, 500);
+  }
+
+  async function resolveAccount() {
+    if (busy) return;
+
+    const bankSelect = document.getElementById("aguBankSelect");
+    const numberInput = document.getElementById("aguAccountNumber");
+
+    const bankCode = bankSelect.value;
+    const accountNumber = numberInput.value.trim();
+
+    const selected = bankSelect.selectedOptions[0];
+    const bankName = selected?.dataset?.bankName || "";
+
+    if (
+      !bankCode ||
+      !bankName ||
+      !/^\d{10}$/.test(accountNumber)
+    ) return;
+
+    try {
+      busy = true;
+
+      const result = await api("", {
+        method: "POST",
+        body: {
+          action: "resolve_account",
+          bank_code: bankCode,
+          account_number: accountNumber
+        }
+      });
+
+      if (
+        numberInput.value !== accountNumber ||
+        bankSelect.value !== bankCode
+      ) return;
+
+      const name = String(result.account_name || "").trim();
+
+      if (!result.verified || !name) {
+        throw new Error("The bank account name could not be verified.");
+      }
+
+      resolved = true;
+      lastResolvedNumber = accountNumber;
+      lastResolvedBank = bankCode;
+
+      document.getElementById("aguResolvedName").textContent = name;
+      document.getElementById("aguNameResult").classList.add("visible");
+      document.getElementById("aguSaveBankButton").disabled = false;
+
+      message(
+        "Account name matches your registered AGU profile. You can now save it.",
+        "success"
+      );
+
+    } catch (error) {
+      resolved = false;
+      document.getElementById("aguNameResult").classList.remove("visible");
+      document.getElementById("aguSaveBankButton").disabled = true;
+      message(error.message, "error");
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function saveAccount(event) {
+    event.preventDefault();
+
+    if (busy) return;
+
+    const bankSelect = document.getElementById("aguBankSelect");
+    const numberInput = document.getElementById("aguAccountNumber");
+    const button = document.getElementById("aguSaveBankButton");
+
+    const bankCode = bankSelect.value;
+    const accountNumber = numberInput.value.trim();
+    const selected = bankSelect.selectedOptions[0];
+    const bankName = selected?.dataset?.bankName || "";
+
+    if (
+      !resolved ||
+      lastResolvedNumber !== accountNumber ||
+      lastResolvedBank !== bankCode
+    ) {
+      message("Please complete successful bank account verification first.", "error");
+      return;
+    }
+
+    if (!bankCode || !bankName || !/^\d{10}$/.test(accountNumber)) {
+      message("Select a bank and enter a valid 10-digit account number.", "error");
+      return;
+    }
+
+    try {
+      busy = true;
+      button.disabled = true;
+      button.textContent = "Rechecking and encrypting…";
+
+      const result = await api("", {
         method: "POST",
         body: {
           action: "save_bank_account",
-          bank_name: bankName,
           bank_code: bankCode,
-          account_name: accountName,
+          bank_name: bankName,
           account_number: accountNumber
         }
       });
 
       document.getElementById("aguBankForm").reset();
+      document.getElementById("aguNameResult").classList.remove("visible");
 
-      showMessage(
+      resolved = false;
+      lastResolvedNumber = "";
+      lastResolvedBank = "";
+
+      message(
         result.message ||
-        "Bank account saved. It is awaiting administrator verification.",
+        "Your encrypted bank account has been saved and is awaiting administrator verification.",
         "success"
       );
 
       await loadAccounts();
+
     } catch (error) {
-      showMessage(error.message, "error");
+      message(error.message, "error");
     } finally {
-      loading = false;
-      button.disabled = false;
-      button.textContent = "Save Bank Account Securely";
+      busy = false;
+      button.disabled = true;
+      button.textContent = "Verify and Save Bank Account";
     }
   }
 
@@ -450,7 +598,7 @@
     if (!list) return;
 
     try {
-      const result = await request("?view=accounts");
+      const result = await api("?view=accounts");
       const accounts = Array.isArray(result.accounts)
         ? result.accounts
         : [];
@@ -469,6 +617,7 @@
         const status = escapeHTML(
           account.verification_status || "pending"
         );
+
         const isDefault = account.is_default === true;
 
         return `
@@ -488,23 +637,25 @@
           </article>
         `;
       }).join("");
+
     } catch (error) {
       list.textContent = error.message;
     }
   }
 
-  async function handleAccountAction(event) {
+  async function onAccountListClick(event) {
     const button = event.target.closest("[data-default-id]");
-    if (!button) return;
+    if (!button || busy) return;
 
     const accountId = button.dataset.defaultId;
 
     if (!accountId) return;
 
-    button.disabled = true;
-
     try {
-      const result = await request("", {
+      busy = true;
+      button.disabled = true;
+
+      const result = await api("", {
         method: "POST",
         body: {
           action: "set_default_account",
@@ -512,15 +663,17 @@
         }
       });
 
-      showMessage(
+      message(
         result.message || "Default bank account updated.",
         "success"
       );
 
       await loadAccounts();
+
     } catch (error) {
-      showMessage(error.message, "error");
+      message(error.message, "error");
     } finally {
+      busy = false;
       button.disabled = false;
     }
   }
@@ -530,7 +683,8 @@
     if (!list) return;
 
     try {
-      const result = await request("?view=withdrawals");
+      const result = await api("?view=withdrawals");
+
       const withdrawals = Array.isArray(result.withdrawals)
         ? result.withdrawals
         : [];
@@ -549,46 +703,42 @@
           <small>${escapeHTML(item.created_at || "")}</small>
         </article>
       `).join("");
+
     } catch (error) {
       list.textContent = error.message;
     }
   }
 
   async function checkSession() {
-    const { data, error } = await client.auth.getSession();
-
+    const { data, error } = await db.auth.getSession();
     if (error) return;
 
-    currentUser = data?.session?.user || null;
-
-    if (currentUser) {
-      mountSection();
+    if (data?.session?.user) {
+      mount();
     } else {
       mounted = false;
       document.getElementById("aguBankSection")?.remove();
     }
   }
 
-  client.auth.onAuthStateChange((event, session) => {
-    currentUser = session?.user || null;
-
-    if (currentUser) {
-      setTimeout(mountSection, 0);
+  db.auth.onAuthStateChange((event, session) => {
+    if (session?.user) {
+      setTimeout(mount, 0);
     } else {
       mounted = false;
       document.getElementById("aguBankSection")?.remove();
     }
   });
 
-  const dashboardObserver = new MutationObserver(() => {
+  const observer = new MutationObserver(() => {
     const dashboard = document.getElementById("dashboardView");
 
     if (
       dashboard &&
       !dashboard.classList.contains("hidden") &&
-      !mounted
+      !document.getElementById("aguBankSection")
     ) {
-      mountSection();
+      mount();
     }
   });
 
@@ -596,7 +746,7 @@
     const dashboard = document.getElementById("dashboardView");
 
     if (dashboard) {
-      dashboardObserver.observe(dashboard, {
+      observer.observe(dashboard, {
         attributes: true,
         attributeFilter: ["class"]
       });
