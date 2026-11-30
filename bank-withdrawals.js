@@ -26,10 +26,9 @@
     SUPABASE_URL,
     SUPABASE_KEY
   );
-
-  const FUNCTION_URL =
-    `${SUPABASE_URL}/functions/v1/agu-bank-withdrawals`;
-
+const FUNCTION_URL =
+  `${SUPABASE_URL}/functions/v1/y-agu-bank-withdrawal`;
+   
   let mounted = false;
   let busy = false;
   let banks = [];
