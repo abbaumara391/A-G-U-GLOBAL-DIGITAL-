@@ -2,7 +2,7 @@
 /* ============================================================
    A G U GLOBAL DIGITAL
    ADMIN BANK MANAGEMENT CENTRE
-   Server-authorized account review and audit history
+   CUSTOMER IDENTITY + SEARCH + CUSTOMER ACCOUNT HISTORY
    ============================================================ */
 
 (() => {
@@ -27,6 +27,8 @@
 
   let busy = false;
   let activeFilter = "pending";
+  let allAccounts = [];
+  let customerFilter = null;
 
   function escapeHTML(value) {
     return String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -36,6 +38,13 @@
       '"': "&quot;",
       "'": "&#039;"
     })[char]);
+  }
+
+  function formatDate(value) {
+    if (!value) return "Not recorded";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "Not recorded";
+    return date.toLocaleString();
   }
 
   function styles() {
@@ -54,13 +63,8 @@
         color: #fff;
       }
 
-      #aguAdminBank h2 {
-        margin: 5px 0 8px;
-      }
-
-      #aguAdminBank h3 {
-        margin: 0 0 12px;
-      }
+      #aguAdminBank h2 { margin: 5px 0 8px; }
+      #aguAdminBank h3 { margin: 0 0 12px; }
 
       #aguAdminBank .admin-bank-muted {
         color: #a9bfd2;
@@ -174,8 +178,7 @@
         color: #8ee5c6;
       }
 
-      #aguAdminBank .admin-bank-status.rejected,
-      #aguAdminBank .admin-bank-status.failed {
+      #aguAdminBank .admin-bank-status.rejected {
         background: #542d36;
         color: #ffb1ba;
       }
@@ -211,11 +214,25 @@
         line-height: 1.5;
       }
 
-      @media(max-width:600px) {
-        #aguAdminBank {
-          padding: 15px;
-        }
+      #aguAdminBank .admin-bank-search {
+        box-sizing: border-box;
+        width: 100%;
+        margin: 12px 0;
+        padding: 13px;
+        border: 1px solid #45627c;
+        border-radius: 9px;
+        background: #071b32;
+        color: #fff;
+        font: inherit;
+      }
 
+      #aguAdminBank .admin-bank-customer {
+        color: #8ee5c6;
+        font-weight: 700;
+      }
+
+      @media(max-width:600px) {
+        #aguAdminBank { padding: 15px; }
         #aguAdminBank .admin-bank-stats {
           grid-template-columns: 1fr;
         }
@@ -228,7 +245,6 @@
   function setMessage(text, type = "") {
     const el = document.getElementById("aguAdminBankMessage");
     if (!el) return;
-
     el.textContent = text;
     el.className = `admin-bank-message ${type}`;
   }
@@ -247,10 +263,7 @@
         "apikey": SUPABASE_KEY,
         "Authorization": `Bearer ${data.session.access_token}`
       },
-      body: JSON.stringify({
-        action,
-        ...extra
-      })
+      body: JSON.stringify({ action, ...extra })
     });
 
     const result = await response.json().catch(() => null);
@@ -285,9 +298,8 @@
       <h2>Bank Management Centre</h2>
 
       <p class="admin-bank-muted">
-        Review customer bank accounts, approve or reject account
-        verification, inspect withdrawal records and review the
-        administrator audit history.
+        Review customer identity, bank accounts, verification
+        decisions, withdrawal records and administrator audit history.
       </p>
 
       <div class="admin-bank-warning">
@@ -317,6 +329,14 @@
         Loading administrator records…
       </div>
 
+      <h3>Find a customer or bank account</h3>
+      <input
+        id="aguAdminSearch"
+        class="admin-bank-search"
+        type="search"
+        placeholder="Search name, email, bank or last four digits"
+        autocomplete="off">
+
       <div class="admin-bank-actions">
         <button type="button" class="admin-bank-tab active"
           data-filter="pending">Pending</button>
@@ -324,9 +344,13 @@
           data-filter="verified">Verified</button>
         <button type="button" class="admin-bank-tab"
           data-filter="rejected">Rejected</button>
+        <button type="button" id="aguAdminAll"
+          class="admin-bank-tab">All accounts</button>
         <button type="button" id="aguAdminRefresh"
-          class="admin-bank-primary">Refresh records</button>
+          class="admin-bank-primary">Refresh</button>
       </div>
+
+      <div id="aguAdminCustomerHistory" class="admin-bank-list"></div>
 
       <div id="aguAdminAccountList" class="admin-bank-list">
         <p class="admin-bank-muted">Loading accounts…</p>
@@ -338,7 +362,6 @@
       <p class="admin-bank-muted">
         Read-only review. No withdrawal can be initiated from this panel.
       </p>
-
       <div id="aguAdminWithdrawalList" class="admin-bank-list">
         <p class="admin-bank-muted">Loading withdrawals…</p>
       </div>
@@ -347,24 +370,25 @@
 
       <h3>Administrator audit history</h3>
       <p class="admin-bank-muted">
-        Records of bank-account decisions and withdrawal administration.
+        Records of administrator verification and withdrawal decisions.
       </p>
-
       <div id="aguAdminAuditList" class="admin-bank-list">
         <p class="admin-bank-muted">Loading audit records…</p>
       </div>
     `;
 
     panel.appendChild(section);
-
     section.addEventListener("click", handleClick);
+
+    document.getElementById("aguAdminSearch")
+      .addEventListener("input", renderAccounts);
 
     loadAll();
   }
 
   async function loadAccounts() {
     const result = await api("list_bank_accounts");
-    const accounts = Array.isArray(result.accounts)
+    allAccounts = Array.isArray(result.accounts)
       ? result.accounts
       : [];
 
@@ -374,7 +398,7 @@
       rejected: 0
     };
 
-    accounts.forEach((account) => {
+    allAccounts.forEach((account) => {
       if (Object.hasOwn(counts, account.verification_status)) {
         counts[account.verification_status]++;
       }
@@ -382,14 +406,115 @@
 
     document.getElementById("aguAdminPendingCount").textContent =
       counts.pending;
-
     document.getElementById("aguAdminVerifiedCount").textContent =
       counts.verified;
-
     document.getElementById("aguAdminRejectedCount").textContent =
       counts.rejected;
 
-    renderAccounts(accounts);
+    renderAccounts();
+  }
+
+  function renderAccounts() {
+    const list = document.getElementById("aguAdminAccountList");
+    if (!list) return;
+
+    const search = (
+      document.getElementById("aguAdminSearch")?.value || ""
+    ).trim().toLowerCase();
+
+    let filtered = allAccounts.filter((account) => {
+      const matchesStatus =
+        activeFilter === "all" ||
+        account.verification_status === activeFilter;
+
+      const searchable = [
+        account.customer_name,
+        account.customer_email,
+        account.customer_phone,
+        account.bank_name,
+        account.account_name,
+        account.account_last_four,
+        account.user_id
+      ].join(" ").toLowerCase();
+
+      return matchesStatus && searchable.includes(search);
+    });
+
+    if (customerFilter) {
+      filtered = filtered.filter(
+        (account) => account.user_id === customerFilter
+      );
+    }
+
+    if (!filtered.length) {
+      list.innerHTML =
+        '<p class="admin-bank-muted">No matching bank accounts found.</p>';
+      return;
+    }
+
+    list.innerHTML = filtered.map((account) => {
+      const id = escapeHTML(account.id);
+      const status = escapeHTML(account.verification_status);
+      const customerName =
+        account.customer_name || "Name not available";
+      const customerEmail =
+        account.customer_email || "Email not available";
+
+      const customerAccountCount = allAccounts.filter(
+        (item) => item.user_id === account.user_id
+      ).length;
+
+      return `
+        <article class="admin-bank-card">
+          <strong>${escapeHTML(account.bank_name)}</strong>
+
+          <small class="admin-bank-customer">
+            Customer: ${escapeHTML(customerName)}
+          </small>
+
+          <small>Email: ${escapeHTML(customerEmail)}</small>
+          <small>Phone: ${escapeHTML(account.customer_phone || "Not available")}</small>
+
+          <small>Account holder: ${escapeHTML(account.account_name)}</small>
+          <small>Account ending: •••• ${escapeHTML(account.account_last_four)}</small>
+          <small>Bank code: ${escapeHTML(account.bank_code)}</small>
+
+          <small>Customer ID: ${escapeHTML(account.user_id)}</small>
+          <small>Accounts belonging to customer: ${customerAccountCount}</small>
+          <small>Added: ${escapeHTML(formatDate(account.created_at))}</small>
+          <small>Verification decision: ${escapeHTML(formatDate(account.verification_date))}</small>
+
+          <span class="admin-bank-status ${status}">
+            ${status.toUpperCase()}
+          </span>
+
+          <div class="admin-bank-actions">
+            <button
+              type="button"
+              data-customer-id="${escapeHTML(account.user_id)}">
+              View customer history
+            </button>
+
+            ${status === "pending" ? `
+              <button
+                type="button"
+                class="admin-bank-approve"
+                data-review-id="${id}"
+                data-review-status="verified">
+                Verify account
+              </button>
+              <button
+                type="button"
+                class="admin-bank-reject"
+                data-review-id="${id}"
+                data-review-status="rejected">
+                Reject account
+              </button>
+            ` : ""}
+          </div>
+        </article>
+      `;
+    }).join("");
   }
 
   async function loadWithdrawals() {
@@ -415,7 +540,7 @@
         <small>Customer ID: ${escapeHTML(item.user_id)}</small>
         <small>Fee: ₦${escapeHTML(item.fee_amount ?? "0")}</small>
         <small>Total debit: ₦${escapeHTML(item.total_debit ?? "0")}</small>
-        <small>Created: ${escapeHTML(item.created_at || "")}</small>
+        <small>Created: ${escapeHTML(formatDate(item.created_at))}</small>
       </article>
     `).join("");
   }
@@ -440,90 +565,58 @@
         <small>Admin ID: ${escapeHTML(item.admin_user_id)}</small>
         <small>Target: ${escapeHTML(item.target_type)}</small>
         <small>Target ID: ${escapeHTML(item.target_id)}</small>
-        <small>Date: ${escapeHTML(item.created_at || "")}</small>
+        <small>Date: ${escapeHTML(formatDate(item.created_at))}</small>
       </article>
     `).join("");
   }
 
-  function renderAccounts(accounts) {
-    const list = document.getElementById("aguAdminAccountList");
-    if (!list) return;
+  async function showCustomerHistory(userId) {
+    const box = document.getElementById("aguAdminCustomerHistory");
 
-    const filtered = accounts.filter(
-      (account) => account.verification_status === activeFilter
-    );
+    try {
+      const result = await api("list_bank_accounts", {
+        user_id: userId
+      });
 
-    if (!filtered.length) {
-      list.innerHTML =
-        `<p class="admin-bank-muted">No ${escapeHTML(activeFilter)} bank accounts found.</p>`;
-      return;
-    }
+      const accounts = Array.isArray(result.accounts)
+        ? result.accounts
+        : [];
 
-    list.innerHTML = filtered.map((account) => {
-      const id = escapeHTML(account.id);
-      const status = escapeHTML(account.verification_status);
+      if (!accounts.length) {
+        box.innerHTML =
+          '<p class="admin-bank-muted">No bank-account history found for this customer.</p>';
+        return;
+      }
 
-      return `
+      const first = accounts[0];
+
+      box.innerHTML = `
         <article class="admin-bank-card">
-          <strong>${escapeHTML(account.bank_name)}</strong>
-          <small>Customer: ${escapeHTML(account.user_id)}</small>
-          <small>Account holder: ${escapeHTML(account.account_name)}</small>
-          <small>Account ending: •••• ${escapeHTML(account.account_last_four)}</small>
-          <small>Bank code: ${escapeHTML(account.bank_code)}</small>
-          <small>Added: ${escapeHTML(account.created_at || "")}</small>
-          <span class="admin-bank-status ${status}">
-            ${status.toUpperCase()}
-          </span>
-
-          ${status === "pending" ? `
-            <div class="admin-bank-actions">
-              <button
-                type="button"
-                class="admin-bank-approve"
-                data-review-id="${id}"
-                data-review-status="verified">
-                Verify account
-              </button>
-              <button
-                type="button"
-                class="admin-bank-reject"
-                data-review-id="${id}"
-                data-review-status="rejected">
-                Reject account
-              </button>
-            </div>
-          ` : ""}
+          <strong>Customer account history</strong>
+          <small>Name: ${escapeHTML(first.customer_name || "Not available")}</small>
+          <small>Email: ${escapeHTML(first.customer_email || "Not available")}</small>
+          <small>Customer ID: ${escapeHTML(userId)}</small>
+          <small>Total saved bank accounts: ${accounts.length}</small>
+          <div class="admin-bank-actions">
+            <button type="button" id="aguClearCustomerHistory">
+              Close customer history
+            </button>
+          </div>
+          ${accounts.map((account) => `
+            <div class="admin-bank-divider"></div>
+            <strong>${escapeHTML(account.bank_name)}</strong>
+            <small>Account holder: ${escapeHTML(account.account_name)}</small>
+            <small>Ending: •••• ${escapeHTML(account.account_last_four)}</small>
+            <small>Status: ${escapeHTML(account.verification_status)}</small>
+            <small>Added: ${escapeHTML(formatDate(account.created_at))}</small>
+            <small>Decision: ${escapeHTML(formatDate(account.verification_date))}</small>
+          `).join("")}
         </article>
       `;
-    }).join("");
-  }
 
-  async function refreshAccountList() {
-    const result = await api("list_bank_accounts");
-    const accounts = Array.isArray(result.accounts)
-      ? result.accounts
-      : [];
-
-    const counts = {
-      pending: 0,
-      verified: 0,
-      rejected: 0
-    };
-
-    accounts.forEach((account) => {
-      if (Object.hasOwn(counts, account.verification_status)) {
-        counts[account.verification_status]++;
-      }
-    });
-
-    document.getElementById("aguAdminPendingCount").textContent =
-      counts.pending;
-    document.getElementById("aguAdminVerifiedCount").textContent =
-      counts.verified;
-    document.getElementById("aguAdminRejectedCount").textContent =
-      counts.rejected;
-
-    renderAccounts(accounts);
+    } catch (error) {
+      setMessage(error.message, "error");
+    }
   }
 
   async function reviewAccount(accountId, status, button) {
@@ -538,7 +631,6 @@
     try {
       busy = true;
       button.disabled = true;
-
       setMessage(`Submitting ${verb} decision…`);
 
       const result = await api("verify_bank_account", {
@@ -547,8 +639,7 @@
       });
 
       setMessage(
-        result.message ||
-        `Bank account ${status} successfully.`,
+        result.message || `Bank account ${status} successfully.`,
         "success"
       );
 
@@ -567,13 +658,10 @@
 
     try {
       setMessage("Loading administrator records…");
-
       await loadAccounts();
       await loadWithdrawals();
       await loadAudit();
-
       setMessage("Administrator records loaded.", "success");
-
     } catch (error) {
       setMessage(error.message, "error");
     }
@@ -584,9 +672,10 @@
 
     if (filterButton) {
       activeFilter = filterButton.dataset.filter;
+      customerFilter = null;
 
       document.querySelectorAll(
-        "#aguAdminBank .admin-bank-tab"
+        "#aguAdminBank .admin-bank-tab[data-filter]"
       ).forEach((button) => {
         button.classList.toggle(
           "active",
@@ -594,12 +683,35 @@
         );
       });
 
-      try {
-        await refreshAccountList();
-      } catch (error) {
-        setMessage(error.message, "error");
-      }
+      renderAccounts();
+      document.getElementById("aguAdminCustomerHistory").innerHTML = "";
+      return;
+    }
 
+    if (event.target.closest("#aguAdminAll")) {
+      activeFilter = "all";
+      customerFilter = null;
+
+      document.querySelectorAll(
+        "#aguAdminBank .admin-bank-tab[data-filter]"
+      ).forEach((button) => button.classList.remove("active"));
+
+      renderAccounts();
+      document.getElementById("aguAdminCustomerHistory").innerHTML = "";
+      return;
+    }
+
+    const customerButton = event.target.closest("[data-customer-id]");
+
+    if (customerButton) {
+      await showCustomerHistory(customerButton.dataset.customerId);
+      return;
+    }
+
+    if (event.target.closest("#aguClearCustomerHistory")) {
+      document.getElementById("aguAdminCustomerHistory").innerHTML = "";
+      customerFilter = null;
+      renderAccounts();
       return;
     }
 
@@ -615,6 +727,8 @@
     }
 
     if (event.target.closest("#aguAdminRefresh")) {
+      customerFilter = null;
+      document.getElementById("aguAdminCustomerHistory").innerHTML = "";
       await loadAll();
     }
   }
